@@ -8,7 +8,7 @@ import { itemShareUrl } from '../../lib/galeriUrl'
 import { shareOrCopy } from '../../lib/share'
 import { downloadBlob } from '../../lib/download'
 import { makeWallpaperBlob, makePhotocardBlob } from '../../lib/cardMaker'
-import { albumKeysOf, DISPLAY_NAME, altOf } from '../../lib/gallery'
+import { albumKeysOf, DISPLAY_NAME, altOf, photosOf } from '../../lib/gallery'
 import { tagsOf, tagLabel } from '../../lib/gallery'
 import { ratioOf, frameStyle, loadedRatio, noteLoaded, PHOTO_BOX_H } from '../../lib/photoFrame'
 import Reactions from './Reactions'
@@ -37,17 +37,19 @@ const photoSrc = (url) => {
 
 // Rasio dari width/height database (migrasi 02); kalau belum ada atau foto yang termuat beda >0,1%,
 // dipakai ukuran asli foto begitu termuat. Sebelum diketahui: bingkai 3:4 lama + contain (foto utuh).
-function PhotoFrame({ it, inert = false }) {
-  const [natural, setNatural] = useState(() => loadedRatio(it.url))
-  const known = ratioOf(it)
+// `url` boleh beda dari it.url untuk foto ke-2 dst. carousel (migrasi 15) — dimensi database
+// hanya milik foto pertama, jadi rasio foto lain diukur dari file-nya sendiri saat termuat.
+function PhotoFrame({ it, url = it.url, inert = false }) {
+  const [natural, setNatural] = useState(() => loadedRatio(url))
+  const known = url === it.url ? ratioOf(it) : null
   const r = natural || known
   function onLoad(e) {
-    const got = noteLoaded(it.url, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight, known)
+    const got = noteLoaded(url, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight, known)
     if (got && got !== natural) setNatural(got)
   }
   return (
     <span className={`relative block overflow-hidden rounded-2xl bg-white/5 mx-auto ${inert ? 'pointer-events-none' : ''}`} style={frameStyle(r)}>
-      <img {...photoSrc(it.url)} alt={altOf(it)} draggable={false} onLoad={onLoad}
+      <img {...photoSrc(url)} alt={altOf(it)} draggable={false} onLoad={onLoad}
         className="absolute inset-0 h-full w-full object-contain" />
     </span>
   )
@@ -92,6 +94,8 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
   const [controlsOn, setControlsOn] = useState(false)
   const [favIds, setFavIds] = useState(() => getFavorites())
   const [shareMsg, setShareMsg] = useState('')
+  // Carousel dalam satu item (migrasi 15): foto keberapa yang sedang tampil untuk item aktif.
+  const [photoIdx, setPhotoIdx] = useState(0)
   const shareTimer = useRef(null)
   const timer = useRef(null)
   const commitTimer = useRef(null)
@@ -107,8 +111,13 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
   const commitRef = useRef(null)
   const live = useRef({})
   const it = items[index]
-  live.current = { it, index, controlsOn, onIndexChange, items, playing }
   const multi = items.length > 1
+  // Foto-foto item aktif (1 untuk item biasa, >1 untuk carousel). photoIdx dijaga tetap
+  // dalam rentang walau item berganti ke item dengan foto lebih sedikit.
+  const itemPhotos = photosOf(it)
+  const photoPos = Math.min(photoIdx, Math.max(0, itemPhotos.length - 1))
+  const activePhotoUrl = itemPhotos[photoPos] || it?.url
+  live.current = { it, index, controlsOn, onIndexChange, items, playing, photoPos, photoCount: itemPhotos.length, setPhotoIdx }
 
   // Jendela 3 slot di sekitar item aktif: [sebelum, aktif, sesudah] — navigasi melingkar seperti sebelumnya.
   const slots = multi
@@ -136,7 +145,15 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
   }
 
   function maju(dir) {
-    if (!busy.current) lompat(dir)
+    if (busy.current) return
+    // Carousel: geser/panah dulu menghabiskan foto-foto item ini, baru pindah item.
+    // Di ujung carousel, geseran berikutnya pindah item seperti biasa (melingkar).
+    const n = itemPhotos.length
+    if (n > 1) {
+      const next = photoPos + dir
+      if (next >= 0 && next < n) { setPhotoIdx(next); return }
+    }
+    lompat(dir)
   }
 
   // --- Mesin geser: listener nempel di window, BUKAN pointer capture di rel ---
@@ -145,6 +162,16 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
     function w() { return viewRef.current?.clientWidth || 0 }
     function commit(dir) {
       const cur = live.current
+      // Carousel: geseran di dalam item yang sama hanya mengganti foto, rel tidak berpindah
+      // item. Di ujung carousel barulah geseran berikutnya pindah item seperti biasa.
+      if (cur.photoCount > 1) {
+        const next = cur.photoPos + dir
+        if (next >= 0 && next < cur.photoCount) {
+          cur.setPhotoIdx(next)
+          setDrag(0, true)
+          return
+        }
+      }
       const width = w()
       if (!width) { cur.onIndexChange((cur.index + dir + cur.items.length) % cur.items.length); return }
       busy.current = true
@@ -216,7 +243,8 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
   }
 
   // Ganti item = mode geser lagi (lapisan penangkap geseran di video YouTube dipasang ulang)
-  useEffect(() => { setControlsOn(false) }, [index])
+  // dan carousel kembali ke foto pertama item itu.
+  useEffect(() => { setControlsOn(false); setPhotoIdx(0) }, [index])
 
   useEffect(() => () => clearTimeout(commitTimer.current), [])
 
@@ -280,7 +308,7 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
   async function makeWallpaper() {
     setMaking('wallpaper')
     try {
-      downloadBlob(await makeWallpaperBlob(it.url), 'wallpaper-h2h.jpg')
+      downloadBlob(await makeWallpaperBlob(activePhotoUrl), 'wallpaper-h2h.jpg')
     } catch {
       // Gambar dari sumber luar bisa memblokir pengolahan di browser.
       flash(t('Wallpaper gagal dibuat untuk foto ini.'))
@@ -294,7 +322,7 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
     try {
       const keys = albumKeysOf(it)
       const name = keys.length ? keys.map((k) => DISPLAY_NAME[k] || k).join(' & ') : (it.idol || 'Hearts2Hearts')
-      const blob = await makePhotocardBlob(it.url, { name, sub: it.era || '' })
+      const blob = await makePhotocardBlob(activePhotoUrl, { name, sub: it.era || '' })
       downloadBlob(blob, `photocard-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`)
     } catch {
       flash(t('Photocard gagal dibuat untuk foto ini.'))
@@ -306,14 +334,14 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
   // dipotong setelah 4 detik. Kalau video tidak berjalan (autoplay diblokir browser), lanjut
   // setelah 4 detik seperti sebelumnya supaya slideshow tidak macet.
   useEffect(() => {
-    if (!playing || items.length < 2) return
+    if (!playing || (items.length < 2 && itemPhotos.length < 2)) return
     timer.current = setTimeout(() => {
       if (it && it.type === 'video' && videoRef.current && !videoRef.current.paused && !videoRef.current.ended) return
       maju(1)
     }, 4000)
     return () => clearTimeout(timer.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, index, items])
+  }, [playing, index, items, photoPos])
 
   useEffect(() => {
     function onKey(e) {
@@ -328,7 +356,7 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, items, onClose])
+  }, [index, items, onClose, photoPos])
 
   if (!it) return null
   // Portal ke <body>: di luar <main> (stacking context z-index 1 dan animasi fade-in-nya), supaya
@@ -359,7 +387,29 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
                   // Slot setinggi kotak maksimum, foto di tengah: tinggi rel sama untuk semua foto.
                   <div className="flex items-center justify-center" style={{ height: PHOTO_BOX_H }}>
                     <div className="relative w-fit">
-                      {s.active ? <Media it={s.it} /> : <MediaTetangga it={s.it} />}
+                      {s.active
+                        ? <PhotoFrame key={`${s.it.id}-${photoPos}`} it={s.it} url={activePhotoUrl} />
+                        : <MediaTetangga it={s.it} />}
+                      {s.active && itemPhotos.length > 1 && (
+                        <>
+                          <span className="absolute left-2.5 top-2.5 z-10 rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-bold tabular-nums text-white shadow backdrop-blur-sm">
+                            {photoPos + 1} / {itemPhotos.length}
+                          </span>
+                          {photoPos > 0 && (
+                            <button onClick={() => setPhotoIdx(photoPos - 1)} aria-label={t('Foto sebelumnya')}
+                              className="absolute left-2 top-1/2 z-10 grid h-9 w-9 -translate-y-1/2 place-items-center rounded-full bg-black/45 text-lg font-bold text-white shadow backdrop-blur-sm">‹</button>
+                          )}
+                          {photoPos < itemPhotos.length - 1 && (
+                            <button onClick={() => setPhotoIdx(photoPos + 1)} aria-label={t('Foto berikutnya')}
+                              className="absolute right-2 top-1/2 z-10 grid h-9 w-9 -translate-y-1/2 place-items-center rounded-full bg-black/45 text-lg font-bold text-white shadow backdrop-blur-sm">›</button>
+                          )}
+                          <span className="absolute bottom-2.5 left-1/2 z-10 flex -translate-x-1/2 gap-1.5" aria-hidden>
+                            {itemPhotos.map((u, j) => (
+                              <span key={u + j} className={`h-1.5 rounded-full shadow transition-all ${j === photoPos ? 'w-4 bg-white' : 'w-1.5 bg-white/50'}`} />
+                            ))}
+                          </span>
+                        </>
+                      )}
                       {s.active && (
                         <button onClick={onClose} aria-label={t('Tutup')} className="absolute right-2.5 top-2.5 z-10 rounded-full bg-plum/70 px-3 py-1.5 text-xs font-bold text-milk shadow-lg backdrop-blur-sm">{t('Tutup')}</button>
                       )}
@@ -403,7 +453,7 @@ export default function Lightbox({ items, index, onIndexChange, onClose, autopla
           <CollectionPicker itemId={it.id} />
           <button onClick={share} className="px-3 py-1.5 rounded-full bg-white/90 text-plum font-bold text-sm"><Icon name="share" size={14} className="mr-1.5" />{t('Bagikan')}</button>
           {it.type !== 'youtube' ? (
-            <a href={`${it.url}?download=${encodeURIComponent(it.url.split('/').pop() || 'hearts2hearts')}`} className="px-3 py-1.5 rounded-full bg-gold text-plum font-bold text-sm"><Icon name="download" size={14} className="mr-1.5" />{t('Unduh')}</a>
+            <a href={`${activePhotoUrl}?download=${encodeURIComponent(activePhotoUrl.split('/').pop() || 'hearts2hearts')}`} className="px-3 py-1.5 rounded-full bg-gold text-plum font-bold text-sm"><Icon name="download" size={14} className="mr-1.5" />{t('Unduh')}</a>
           ) : (
             <a href={it.url} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-full bg-gold text-plum font-bold text-sm">{t('Buka di YouTube')}</a>
           )}

@@ -8,7 +8,7 @@ import { measureFile, measureImage, isMissingColumnError } from '../../lib/image
 import SiteNav from '../components/SiteNav'
 import ConfirmModal from '../components/ConfirmModal'
 import { downloadBlob } from '../../lib/download'
-import { TAGS, tagLabel, canonIdol } from '../../lib/gallery'
+import { TAGS, tagLabel, canonIdol, photosOf, storagePathOf } from '../../lib/gallery'
 import { suggestTags } from '../../lib/tagSuggest'
 import AdminReports from '../components/AdminReports'
 import AdminTagSuggest from '../components/AdminTagSuggest'
@@ -76,6 +76,8 @@ export default function Admin() {
   const [busy, setBusy] = useState(false)
   const [f, setF] = useState({ idol: '', title: '', group: '', era: '', note: '', yt: '', date: '', tags: [], alt: '' })
   const [queue, setQueue] = useState([]) // {id, file, url, rotation, status}
+  // Carousel: semua foto di antrean jadi SATU item satu judul, fotonya digeser-geser.
+  const [carousel, setCarousel] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [editing, setEditing] = useState(null) // item id being edited
   const [editVal, setEditVal] = useState({})
@@ -151,16 +153,18 @@ export default function Admin() {
   }
 
   // Peringatan foto ganda per file di antrean: mirip foto di galeri, atau mirip file lain di antrean ini.
+  // Mode carousel memang untuk foto yang mirip-mirip, jadi kemiripan ANTAR file antrean tidak
+  // diperingatkan; yang mirip foto galeri tetap diperingatkan.
   const queueDupes = useMemo(() => {
     const out = {}
     queue.forEach((q, i) => {
       if (!q.hash) return
       const inGallery = findSimilar(q.hash, items)[0]
-      const inQueue = queue.slice(0, i).find((o) => hamming(o.hash, q.hash) <= SIMILAR_MAX)
+      const inQueue = carousel ? null : queue.slice(0, i).find((o) => hamming(o.hash, q.hash) <= SIMILAR_MAX)
       if (inGallery || inQueue) out[q.id] = { inGallery, inQueue }
     })
     return out
-  }, [queue, items])
+  }, [queue, items, carousel])
   const ytCheck = useMemo(() => splitYoutubeDupes(f.yt.split('\n').map((s) => s.trim()).filter(Boolean), items, ytId), [f.yt, items])
 
   async function add(e) {
@@ -195,6 +199,57 @@ export default function Admin() {
       const done = validYt.length > 1 ? t('Selesai: {ok}/{n} link tersimpan ✓', { ok, n: validYt.length }) : t('Tersimpan ✓')
       setMsg(ytDupes.length ? `${done} ${t('{n} link dilewati karena sudah ada.', { n: ytDupes.length })}` : done)
       load()
+      return
+    }
+
+    // Carousel: semua foto antrean diunggah, lalu disimpan sebagai SATU item.
+    // Foto pertama jadi url/path/dimensi/phash item; sisanya masuk kolom photos (migrasi 15).
+    // Kalau satu foto gagal diunggah, item tidak disimpan sama sekali (tidak ada carousel pincang).
+    if (carousel && queue.length > 1) {
+      const fotoSaja = queue.every((q) => q.file.type.startsWith('image/'))
+      if (!fotoSaja) {
+        setBusy(false)
+        return setMsg(t('Carousel hanya untuk foto — buang video dari antrean, atau matikan mode carousel.'))
+      }
+      if (queue.length > 10) {
+        setBusy(false)
+        return setMsg(t('Carousel maksimal 10 foto dalam satu item.'))
+      }
+      const uploaded = []
+      try {
+        for (const q of queue) {
+          setQueue((cur) => cur.map((it) => (it.id === q.id ? { ...it, status: 'memproses' } : it)))
+          let file = q.file
+          if (q.rotation) file = await rotateImageFile(file, q.rotation)
+          file = await compressImage(file)
+          const path = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${file.name.replace(/[^\w.-]/g, '_')}`
+          const up = await sb.storage.from('gallery').upload(path, file)
+          if (up.error) throw up.error
+          const url = sb.storage.from('gallery').getPublicUrl(path).data.publicUrl
+          uploaded.push({ q, file, path, url })
+          setQueue((cur) => cur.map((it) => (it.id === q.id ? { ...it, status: 'selesai ✓' } : it)))
+          setMsg(t('Mengunggah… {ok}/{n} selesai', { ok: uploaded.length, n: queue.length }))
+        }
+        const first = uploaded[0]
+        let dims = {}
+        try { dims = await measureFile(first.file) } catch { dims = {} }
+        try { dims.phash = await dhashOfBlob(first.file) } catch { /* lewati */ }
+        const row = {
+          ...baseRow, title: (f.title || first.q.file.name.replace(/\.\w+$/, '')).trim(),
+          path: first.path, type: 'photo', url: first.url, ...backdate(0),
+        }
+        const { error } = await insertItem(row, { ...dims, ...tagExtra, photos: uploaded.slice(1).map((u) => u.url) })
+        if (error) throw error
+        setBusy(false)
+        setMsg(t('Selesai: 1 item carousel ({n} foto) tersimpan ✓', { n: uploaded.length }))
+        setF({ ...f, title: '' })
+        setQueue([])
+        if (fileInput.current) fileInput.current.value = ''
+        load()
+      } catch (err) {
+        setBusy(false)
+        setMsg(t('Gagal menyimpan carousel — item tidak disimpan. Coba lagi.'))
+      }
       return
     }
 
@@ -256,8 +311,10 @@ export default function Admin() {
       setMsg(t('Gagal menghapus item dari database — item TIDAK dihapus. Coba lagi.'))
       return
     }
-    if (it.path) {
-      const { error: stErr } = await sb.storage.from('gallery').remove([it.path])
+    // Semua file item ini: foto pertama (path) + foto carousel berikutnya (dari URL photos).
+    const paths = [...new Set([it.path, ...photosOf(it).map(storagePathOf)].filter(Boolean))]
+    if (paths.length) {
+      const { error: stErr } = await sb.storage.from('gallery').remove(paths)
       if (stErr) setMsg(t('Item terhapus, tapi file gambarnya gagal dibersihkan dari storage.'))
     }
     setPendingDelete(null)
@@ -416,6 +473,17 @@ export default function Admin() {
               </div>
             </div>
 
+            {queue.length > 1 && (
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-rose/40 bg-white px-3 py-2.5 text-sm dark:border-rose/25 dark:bg-white/10">
+                <input type="checkbox" checked={carousel} onChange={(e) => setCarousel(e.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#5b2a4a]" />
+                <span>
+                  <span className="font-bold dark:text-milk">{t('Jadikan satu item carousel')}</span>
+                  <span className="block text-xs text-plum/60 dark:text-milk/60">
+                    {t('Semua foto di antrean jadi satu item satu judul, fotonya bisa digeser-geser. Buat foto yang mirip-mirip dari satu unggahan.')}
+                  </span>
+                </span>
+              </label>
+            )}
             {Object.keys(queueDupes).length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gold/60 bg-gold/10 px-3 py-2 text-xs font-bold text-plum dark:text-milk" role="status">
                 <span>⚠ {t('{n} file mirip foto yang sudah ada — periksa dulu sebelum diunggah.', { n: Object.keys(queueDupes).length })}</span>
@@ -464,7 +532,7 @@ export default function Admin() {
               <p className="text-xs font-bold text-gold" role="status">⚠ {t('{n} link sudah ada di galeri (atau ditempel dua kali) dan akan dilewati.', { n: ytCheck.dupes.length })}</p>
             )}
             <button disabled={busy} className={btn}>
-              {queue.length > 1 ? t('Tambah {n} item ke galeri', { n: queue.length }) : f.yt.trim().includes('\n') || (f.yt.match(/youtu/g) || []).length > 1 ? t('Tambah semua link YouTube') : t('Tambah ke galeri')}
+              {carousel && queue.length > 1 ? t('Tambah 1 item carousel ({n} foto)', { n: queue.length }) : queue.length > 1 ? t('Tambah {n} item ke galeri', { n: queue.length }) : f.yt.trim().includes('\n') || (f.yt.match(/youtu/g) || []).length > 1 ? t('Tambah semua link YouTube') : t('Tambah ke galeri')}
             </button>
             <button type="button" onClick={() => sb.auth.signOut()} className="ml-3 text-sm underline dark:text-milk">{t('Keluar')}</button>
           </form>

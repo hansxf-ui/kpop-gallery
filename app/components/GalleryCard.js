@@ -5,7 +5,7 @@ import Link from 'next/link'
 import Image from 'next/image'
 import { imgOpt } from '../../lib/supabase'
 import { supabaseLoader, hasDimensions } from '../../lib/imageLoader'
-import { thumbOf, albumKeysOf, altOf } from '../../lib/gallery'
+import { thumbOf, albumKeysOf, altOf, photoCountOf } from '../../lib/gallery'
 import Icon from './Icon'
 import Emoji from './Emoji'
 
@@ -57,13 +57,19 @@ export default function GalleryCard({ it, isFav, onOpen, onFav, showIdol = true,
                 onLoad={() => setLoaded(true)} onError={() => setLoaded(true)}
                 className={`w-full transition-opacity duration-300 ${loaded ? 'opacity-100' : 'opacity-0'}`} />}
           {it.type !== 'photo' && <span className="absolute inset-0 grid place-items-center text-white drop-shadow-lg" aria-hidden><Icon name="play" fill size={36} /></span>}
+          {photoCountOf(it) > 1 && (
+            <span className="absolute right-2 top-2 flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[11px] font-bold tabular-nums text-white shadow backdrop-blur-sm"
+              aria-label={t('{n} foto, geser untuk melihat semuanya', { n: photoCountOf(it) })}>
+              <Icon name="image" size={12} />{photoCountOf(it)}
+            </span>
+          )}
           {isNew && <span className="absolute left-2 top-2 rounded-full bg-gold px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-plum shadow">{t('Baru')}</span>}
         </div>
         <p className={`truncate px-2 text-sm font-bold dark:text-milk ${showIdol ? 'pt-2.5' : 'py-2.5'}`}>{label}</p>
       </button>
       <button type="button" onClick={fav} aria-pressed={isFav}
         aria-label={favLabel || t('Favoritkan {judul}', { judul: label })}
-        className="absolute right-4 top-4 z-10 grid h-8 w-8 place-items-center rounded-full bg-white/85 text-base shadow-sm transition hover:scale-110">
+        className={`absolute right-4 z-10 grid h-8 w-8 place-items-center rounded-full bg-white/85 text-base shadow-sm transition hover:scale-110 ${photoCountOf(it) > 1 ? 'top-11' : 'top-4'}`}>
         {/* Belum favorit = ikon garis hati (hati putih Twemoji tidak terlihat di tombol putih). */}
         {isFav ? <Emoji char="❤" size={18} /> : <Icon name="heart" size={18} strokeWidth={2.2} className="text-plum" />}
       </button>

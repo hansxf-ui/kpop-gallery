@@ -1,7 +1,7 @@
 'use client'
 import { useEffect, useMemo, useState } from 'react'
 import { sb, imgOpt, isMissingColumn } from '../../lib/supabase'
-import { ALBUM_KEYS, DISPLAY_NAME, TAGS, namesOf, thumbOf, tagLabel, canonIdol } from '../../lib/gallery'
+import { ALBUM_KEYS, DISPLAY_NAME, TAGS, namesOf, thumbOf, tagLabel, canonIdol, photosOf, storagePathOf } from '../../lib/gallery'
 import { filterAdminItems, groupTagUpdates, chunk } from '../../lib/adminTools'
 import { useT } from '../../lib/i18n'
 import ConfirmModal from './ConfirmModal'
@@ -90,13 +90,19 @@ export default function AdminItemList({ items, editing, renderEditor, onEdit, on
     run(async () => {
       let gone = []
       for (const part of chunk(ids, 100)) {
-        const { data, error } = await sb.from('items').delete().in('id', part).select('id, path')
+        // photos ikut diambil supaya file carousel ke-2 dst. ikut dibersihkan dari storage.
+        // Kolom belum ada (migrasi 15 belum jalan) → ulangi tanpa photos.
+        let { data, error } = await sb.from('items').delete().in('id', part).select('id, path, url, type, photos')
+        if (error && isMissingColumn(error)) {
+          ;({ data, error } = await sb.from('items').delete().in('id', part).select('id, path'))
+        }
         if (error) throw error
         gone = gone.concat(data || [])
       }
       if (gone.length === 0) return noPermission()
       let storageFail = 0
-      for (const part of chunk(gone.map((r) => r.path).filter(Boolean), 100)) {
+      const allPaths = [...new Set(gone.flatMap((r) => [r.path, ...photosOf(r).map(storagePathOf)]).filter(Boolean))]
+      for (const part of chunk(allPaths, 100)) {
         const { error } = await sb.storage.from('gallery').remove(part)
         if (error) storageFail += part.length
       }
